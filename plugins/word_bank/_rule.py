@@ -27,8 +27,19 @@ async def check(
     problem = text
     if not text and len(img_list) == 1:
         try:
-            r = await AsyncHttpx.get(img_list[0])
-            problem = str(imagehash.average_hash(Image.open(BytesIO(r.content))))
+            url = img_list[0]
+            if url.startswith("base64://"):
+                import base64
+
+                b64_data = url[len("base64://") :]
+                # 兼容部分可能带 data:image/xxx;base64, 前缀的情况
+                if "," in b64_data:
+                    b64_data = b64_data.split(",", 1)[1]
+                img_bytes = base64.b64decode(b64_data)
+            else:
+                r = await AsyncHttpx.get(url)
+                img_bytes = r.content
+            problem = str(imagehash.average_hash(Image.open(BytesIO(img_bytes))))
         except Exception as e:
             logger.warning("获取图片失败", "词条检测", session=session, e=e)
     if at_list:
