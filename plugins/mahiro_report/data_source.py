@@ -3,6 +3,7 @@ import hashlib
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
+from typing import ClassVar
 
 from zhdate import ZhDate
 from zhenxun import ui
@@ -17,7 +18,11 @@ from .date import get_festivals_dates
 class Report:
     hitokoto_url = "https://v1.hitokoto.cn/?c=a"
     alapi_url = "https://v3.alapi.cn/api/zaobao"
-    six_url = "https://60s.viki.moe/v2/60s"  # 如域名无法访问，可使用公共实例: https://docs.60s-api.viki.moe/7306811m0
+    six_urls: ClassVar[tuple[str, ...]] = (
+        "https://60s.viki.moe/v2/60s",
+        "https://60s.b23.run/v2/60s",
+    )  # 主域名限流时自动回退公共实例: https://docs.60s-api.viki.moe/7306811m0
+    six_url = six_urls[0]
     bili_url = "https://s.search.bilibili.com/main/hotword"
     it_url = "https://www.ithome.com/rss/"
     anime_url = "https://api.bgm.tv/calendar"
@@ -165,13 +170,23 @@ class Report:
         """获取60S读世界"""
         if Config.get_config("alapi", "ALAPI_TOKEN"):
             return await cls.get_alapi_data()
-        try:
-            res = await AsyncHttpx.get(cls.six_url)
-            data = SixData(**res.json())
-            return data.data.news[:11] if len(data.data.news) > 11 else data.data.news
-        except Exception as e:
-            logger.error(f"获取60S读世界失败: {e}")
-            return ["获取60S读世界失败 QAQ"]
+        last_err: Exception | None = None
+        for url in cls.six_urls:
+            try:
+                res = await AsyncHttpx.get(url, timeout=15)
+                if res.status_code != 200:
+                    raise RuntimeError(f"状态码异常: {res.status_code}")
+                data = SixData(**res.json())
+                if not data.data.news:
+                    raise ValueError("返回新闻列表为空")
+                return (
+                    data.data.news[:11] if len(data.data.news) > 11 else data.data.news
+                )
+            except Exception as e:
+                last_err = e
+                logger.warning(f"获取60S读世界数据源失败 [{url}]: {e}")
+        logger.error(f"获取60S读世界失败: {last_err}")
+        return ["获取60S读世界失败 QAQ"]
 
     @classmethod
     async def get_it(cls) -> list[str]:

@@ -33,20 +33,20 @@ class Hitokoto(BaseModel):
 class SixDataTo(BaseModel):
     news: list[str]
     """新闻"""
-    tip: str
+    tip: str | None = None
     """tip"""
-    updated: str
+    updated: int | str | None = None
     """更新日期"""
-    link: str
+    link: str | None = None
     """链接"""
-    cover: str
+    cover: str | None = None
     """图片"""
 
 
 class SixData(BaseModel):
-    code: int
+    code: int | None = None
     """状态码"""
-    message: str
+    message: str = ""
     """返回内容"""
     data: SixDataTo
     """数据"""
