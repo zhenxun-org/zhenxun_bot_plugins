@@ -35,6 +35,12 @@ class Report:
     cover_fetch_retries = 2
     cover_cache_ttl_days = 30
 
+    _fallback_hitokoto = "获取今日一言失败 QAQ"
+    _fallback_bili: ClassVar[list[str]] = ["获取B站热点失败 QAQ"]
+    _fallback_six: ClassVar[list[str]] = ["获取60S读世界失败 QAQ"]
+    _fallback_it: ClassVar[list[str]] = ["获取IT资讯失败 QAQ"]
+    _fallback_anime: ClassVar[list[tuple[str, str]]] = [("获取今日新番失败 QAQ", "")]
+
     week = {  # noqa: RUF012
         0: "一",
         1: "二",
@@ -169,10 +175,6 @@ class Report:
             if file.exists():
                 return file
 
-            for old_file in REPORT_PATH.glob("*.png"):
-                if old_file.is_file():
-                    old_file.unlink()
-
             zhdata = ZhDate.from_datetime(now)
             hitokoto, bili, six, it, anime = await asyncio.gather(
                 *[
@@ -183,6 +185,19 @@ class Report:
                     cls.get_anime(),
                 ]
             )
+            # 若全部外部数据源均失败，抛出异常避免清理旧图或缓存空白日报
+            if (
+                hitokoto == cls._fallback_hitokoto
+                and bili == cls._fallback_bili
+                and six == cls._fallback_six
+                and it == cls._fallback_it
+                and anime == cls._fallback_anime
+            ):
+                raise RuntimeError("真寻日报所有外部数据源均获取失败，取消落盘缓存")
+
+            for old_file in REPORT_PATH.glob("*.png"):
+                if old_file.is_file():
+                    old_file.unlink()
             full_show = Config.get_config("mahiro_report", "FULL_SHOW")
             if full_show is None:
                 # 兼容历史小写配置键
@@ -214,23 +229,31 @@ class Report:
     async def get_hitokoto(cls) -> str:
         """获取今日一言"""
         try:
-            res = await AsyncHttpx.get(cls.hitokoto_url)
+            res = await AsyncHttpx.get(cls.hitokoto_url, timeout=15)
             data = Hitokoto(**res.json())
             return data.hitokoto
         except Exception as e:
             logger.error(f"获取今日一言失败: {e}")
-            return "获取今日一言失败 QAQ"
+            return cls._fallback_hitokoto
 
     @classmethod
     async def get_bili(cls) -> list[str]:
         """获取B站热点"""
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://www.bilibili.com/",
+        }
         try:
-            res = await AsyncHttpx.get(cls.bili_url)
+            res = await AsyncHttpx.get(cls.bili_url, headers=headers, timeout=15)
             data = res.json()
             return [item["keyword"] for item in data["list"]]
         except Exception as e:
             logger.error(f"获取B站热点失败: {e}")
-            return ["获取B站热点失败 QAQ"]
+            return list(cls._fallback_bili)
 
     @classmethod
     async def get_alapi_data(cls) -> list[str]:
@@ -239,7 +262,9 @@ class Report:
         payload = {"token": token, "format": "json"}
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         try:
-            res = await AsyncHttpx.post(cls.alapi_url, data=payload, headers=headers)
+            res = await AsyncHttpx.post(
+                cls.alapi_url, data=payload, headers=headers, timeout=15
+            )
             if res.status_code != 200:
                 return ["Error: Unable to fetch data"]
             data = res.json()
@@ -270,29 +295,29 @@ class Report:
                 last_err = e
                 logger.warning(f"获取60S读世界数据源失败 [{url}]: {e}")
         logger.error(f"获取60S读世界失败: {last_err}")
-        return ["获取60S读世界失败 QAQ"]
+        return list(cls._fallback_six)
 
     @classmethod
     async def get_it(cls) -> list[str]:
         """获取IT资讯"""
         try:
-            res = await AsyncHttpx.get(cls.it_url)
+            res = await AsyncHttpx.get(cls.it_url, timeout=15)
             root = ET.fromstring(res.text)
             titles = []
             for item in root.findall("./channel/item"):
                 title_element = item.find("title")
-                if title_element is not None:
+                if title_element is not None and title_element.text:
                     titles.append(title_element.text)
             return titles[:11] if len(titles) > 11 else titles
         except Exception as e:
             logger.error(f"获取IT资讯失败: {e}")
-            return ["获取IT资讯失败 QAQ"]
+            return list(cls._fallback_it)
 
     @classmethod
     async def get_anime(cls) -> list[tuple[str, str]]:
         """获取今日新番"""
         try:
-            res = await AsyncHttpx.get(cls.anime_url)
+            res = await AsyncHttpx.get(cls.anime_url, timeout=15)
             data_list = []
             payload = res.json()
             target_weekday_id = datetime.now().weekday() + 1
@@ -305,7 +330,7 @@ class Report:
                 payload[-1] if payload else None,
             )
             if not anime_raw:
-                return [("获取今日新番失败 QAQ", "")]
+                return list(cls._fallback_anime)
             anime = Anime(**anime_raw)
             # 优先选取有封面的番剧顺延补足展示上限，总数不足时再回退保留无封面条目
             with_cover = [item for item in anime.items if item.image_urls]
@@ -328,4 +353,4 @@ class Report:
             return data_list
         except Exception as e:
             logger.error(f"获取今日新番失败: {e}")
-            return [("获取今日新番失败 QAQ", "")]
+            return list(cls._fallback_anime)

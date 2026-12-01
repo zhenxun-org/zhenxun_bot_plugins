@@ -22,6 +22,8 @@ def get_next_year_festival_date(
     festival_name: str, current_festival_date: date
 ) -> date:
     """获取下一个该节日的日期"""
+    if festival_name == "清明节":
+        return find_tomb_sweeping_day(current_festival_date.year + 1)
     if festival_name not in lunar_festivals:
         # 对于固定日期的节日，直接增加一年
         return current_festival_date.replace(year=current_festival_date.year + 1)
@@ -33,19 +35,26 @@ def get_next_year_festival_date(
 
 
 def find_tomb_sweeping_day(year: int) -> date:
-    # 春分通常在3月20日或21日
+    """计算指定年份清明节日期（超出 chinese_calendar 年份范围时使用节气公式兜底）"""
     start_date = date(year, 3, 20)
-
-    # 查找春分的确切日期
-    spring_equinox = next(
-        (
-            start_date + timedelta(days=i)
-            for i in range(3)
-            if calendar.get_holiday_detail(start_date + timedelta(days=i))[1] == "春分"
-        ),
-        start_date,
-    )
-    return spring_equinox + timedelta(days=15)
+    try:
+        spring_equinox = next(
+            (
+                start_date + timedelta(days=i)
+                for i in range(3)
+                if calendar.get_holiday_detail(start_date + timedelta(days=i))[1]
+                == "春分"
+            ),
+            None,
+        )
+        if spring_equinox is not None:
+            return spring_equinox + timedelta(days=15)
+    except NotImplementedError:
+        pass
+    # 21世纪清明节通用近似公式（2000-2099 年精确）
+    y = year % 100
+    day = int(y * 0.2422 + 4.81) - (y // 4)
+    return date(year, 4, day)
 
 
 def days_until_festival(festival_name: str, today: date, festival_date: date) -> int:
