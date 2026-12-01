@@ -1,8 +1,11 @@
 import asyncio
-import hashlib
-import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from datetime import datetime
+import hashlib
+import os
 from pathlib import Path
+import time
+import xml.etree.ElementTree as ET
 
 from zhdate import ZhDate
 from zhenxun import ui
@@ -22,6 +25,10 @@ class Report:
     it_url = "https://www.ithome.com/rss/"
     anime_url = "https://api.bgm.tv/calendar"
     cover_path = REPORT_PATH / "covers"
+    anime_display_limit = 8
+    cover_max_concurrency = 4
+    cover_fetch_retries = 2
+    cover_cache_ttl_days = 30
 
     week = {  # noqa: RUF012
         0: "一",
@@ -42,30 +49,107 @@ class Report:
         digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
         return cls.cover_path / f"{digest}{suffix}"
 
+    @staticmethod
+    def _is_valid_image_bytes(data: bytes) -> bool:
+        if not data:
+            return False
+        return (
+            data.startswith(b"\xff\xd8\xff")
+            or data.startswith(b"\x89PNG\r\n\x1a\n")
+            or data.startswith((b"GIF87a", b"GIF89a"))
+            or (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+        )
+
     @classmethod
-    async def _cache_anime_cover(cls, title: str, url: str) -> str:
-        if not url:
-            return ""
-        local_file = cls._get_cover_cache_file(url)
-        if local_file.exists() and local_file.stat().st_size > 0:
-            return local_file.resolve().as_uri()
+    def _has_valid_cached_cover(cls, file_path: Path) -> bool:
+        if not file_path.exists() or file_path.stat().st_size == 0:
+            return False
         try:
-            cls.cover_path.mkdir(parents=True, exist_ok=True)
-            image_bytes = await AsyncHttpx.get_content(
-                url,
-                headers={
-                    "Referer": "https://bgm.tv/",
-                    "User-Agent": "Mozilla/5.0",
-                },
-                timeout=20,
-            )
-            if not image_bytes:
-                return ""
-            local_file.write_bytes(image_bytes)
-            return local_file.resolve().as_uri()
-        except Exception as e:
-            logger.warning(f"缓存新番封面失败: {title} -> {url}: {e}")
+            with file_path.open("rb") as f:
+                header = f.read(16)
+        except OSError:
+            return False
+        return cls._is_valid_image_bytes(header)
+
+    @classmethod
+    def _cleanup_expired_covers(cls) -> None:
+        if not cls.cover_path.exists():
+            return
+        expire_before = time.time() - cls.cover_cache_ttl_days * 86400
+        try:
+            for item in cls.cover_path.iterdir():
+                if not item.is_file():
+                    continue
+                try:
+                    if item.stat().st_mtime < expire_before:
+                        item.unlink(missing_ok=True)
+                except OSError:
+                    continue
+        except OSError as e:
+            logger.warning(f"清理过期新番封面缓存失败: {e}")
+
+    @classmethod
+    async def _cache_anime_cover(
+        cls,
+        title: str,
+        urls: str | Sequence[str],
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> str:
+        candidates = [urls] if isinstance(urls, str) else list(urls)
+        candidates = [u.strip() for u in candidates if u and u.strip()]
+        if not candidates:
             return ""
+
+        for url in candidates:
+            local_file = cls._get_cover_cache_file(url)
+            if cls._has_valid_cached_cover(local_file):
+                # 刷新 mtime，避免长期连载番剧的有效封面被 TTL 清理
+                try:
+                    os.utime(local_file, None)
+                except OSError:
+                    pass
+                return local_file.resolve().as_uri()
+            if local_file.exists():
+                local_file.unlink(missing_ok=True)
+
+        cls.cover_path.mkdir(parents=True, exist_ok=True)
+        headers = {
+            "Referer": "https://bgm.tv/",
+            "User-Agent": "Mozilla/5.0",
+        }
+
+        async def _download(target_url: str) -> bytes:
+            if semaphore is None:
+                return await AsyncHttpx.get_content(
+                    target_url, headers=headers, timeout=20
+                )
+            async with semaphore:
+                return await AsyncHttpx.get_content(
+                    target_url, headers=headers, timeout=20
+                )
+
+        # 按候选优先级依次尝试（large -> common -> medium），单候选支持短退避重试
+        for url in candidates:
+            local_file = cls._get_cover_cache_file(url)
+            for attempt in range(1, cls.cover_fetch_retries + 1):
+                try:
+                    image_bytes = await _download(url)
+                    if not cls._is_valid_image_bytes(image_bytes):
+                        logger.warning(
+                            f"新番封面内容校验失败(第{attempt}次): {title} -> {url}"
+                        )
+                    else:
+                        temp_file = local_file.with_name(f".{local_file.name}.tmp")
+                        temp_file.write_bytes(image_bytes)
+                        temp_file.replace(local_file)
+                        return local_file.resolve().as_uri()
+                except Exception as e:
+                    logger.warning(
+                        f"缓存新番封面失败(第{attempt}次): {title} -> {url}: {e}"
+                    )
+                if attempt < cls.cover_fetch_retries:
+                    await asyncio.sleep(0.5 * attempt)
+        return ""
 
     @classmethod
     async def get_report_image(cls) -> Path:
@@ -208,14 +292,23 @@ class Report:
             if not anime_raw:
                 return [("获取今日新番失败 QAQ", "")]
             anime = Anime(**anime_raw)
-            anime_items = anime.items[:8]
+            # 优先选取有封面的番剧顺延补足展示上限，总数不足时再回退保留无封面条目
+            with_cover = [item for item in anime.items if item.image_urls]
+            without_cover = [item for item in anime.items if not item.image_urls]
+            anime_items = with_cover[: cls.anime_display_limit]
+            if len(anime_items) < cls.anime_display_limit:
+                need = cls.anime_display_limit - len(anime_items)
+                anime_items.extend(without_cover[:need])
+
             titles = [data.name_cn or data.name for data in anime_items]
+            semaphore = asyncio.Semaphore(cls.cover_max_concurrency)
             images = await asyncio.gather(
                 *[
-                    cls._cache_anime_cover(title, data.image)
+                    cls._cache_anime_cover(title, data.image_urls, semaphore)
                     for title, data in zip(titles, anime_items, strict=True)
                 ]
             )
+            cls._cleanup_expired_covers()
             data_list.extend(zip(titles, images, strict=True))
             return data_list
         except Exception as e:

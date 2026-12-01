@@ -5,6 +5,13 @@ REPORT_PATH = DATA_PATH / "mahiro_report"
 REPORT_PATH.mkdir(parents=True, exist_ok=True)
 
 
+def _normalize_image_url(url: str) -> str:
+    normalized = url.strip()
+    if normalized.startswith("http://"):
+        return f"https://{normalized[7:]}"
+    return normalized
+
+
 class Hitokoto(BaseModel):
     id: int
     """id"""
@@ -66,11 +73,25 @@ class WeekDay(BaseModel):
 class AnimeItem(BaseModel):
     name: str
     name_cn: str
-    images: dict | None
+    images: dict[str, str | None] | None = None
+
+    @property
+    def image_urls(self) -> list[str]:
+        if not self.images:
+            return []
+        urls: list[str] = []
+        for key in ("large", "common", "medium", "small", "grid"):
+            raw = self.images.get(key)
+            if isinstance(raw, str) and raw.strip():
+                normalized = _normalize_image_url(raw)
+                if normalized not in urls:
+                    urls.append(normalized)
+        return urls
 
     @property
     def image(self) -> str:
-        return self.images["large"] if self.images else ""
+        urls = self.image_urls
+        return urls[0] if urls else ""
 
 
 class Anime(BaseModel):
