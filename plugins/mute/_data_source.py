@@ -1,3 +1,4 @@
+import math
 import time
 from typing import TypedDict
 
@@ -8,6 +9,17 @@ from zhenxun.configs.path_config import DATA_PATH
 from zhenxun.services.log import logger
 
 base_config = Config.get("mute_setting")
+
+
+def _normalize_timestamp(value: float | None) -> float | None:
+    if (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    ):
+        return float(value)
+    return None
 
 
 class GroupData(BaseModel):
@@ -87,13 +99,23 @@ class MuteManager:
         with open(self.file, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4, ensure_ascii=False)
 
-    def add_message(self, user_id: str, group_id: str, message: str) -> int:
+    def add_message(
+        self,
+        user_id: str,
+        group_id: str,
+        message: str,
+        *,
+        event_time: float | None = None,
+        received_time: float | None = None,
+    ) -> int:
         """添加消息
 
         参数:
             user_id: 用户id
             group_id: 群组id
             message: 消息内容
+            event_time: 平台事件携带的原始时间戳
+            received_time: Bot 收到事件的时间戳
 
         返回:
             int: 禁言时长
@@ -104,15 +126,25 @@ class MuteManager:
         if not message:
             return 0
 
+        received_at = _normalize_timestamp(received_time)
+        if received_at is None:
+            received_at = time.time()
+        occurred_at = _normalize_timestamp(event_time)
+        if occurred_at is None:
+            occurred_at = received_at
+
+        # 跳过协议端断线重连后补发的过期旧消息，避免集中到达触发误禁言
+        if received_at - occurred_at > group_data.time:
+            return 0
+
         message_data: dict[str, UserMessageData] = group_data.message_data
-        now = time.time()
 
         # 清理长时间未活跃的用户缓存，避免内存持续增长
         stale_threshold = max(group_data.time * 3, 60)
         stale_users = [
             uid
             for uid, data in message_data.items()
-            if now - data["time"] > stale_threshold
+            if received_at - data["time"] > stale_threshold
         ]
         for uid in stale_users:
             del message_data[uid]
@@ -121,15 +153,18 @@ class MuteManager:
 
         if not user_data:
             message_data[user_id] = {
-                "time": now,
+                "time": occurred_at,
                 "count": 1,
                 "message": message,
             }
             return 0
 
-        # 超过检测时间窗口，重置计数
-        if now - user_data["time"] > group_data.time:
-            user_data["time"] = now
+        # 超过检测时间窗口或事件时间倒流，重置计数
+        if (
+            occurred_at < user_data["time"]
+            or occurred_at - user_data["time"] > group_data.time
+        ):
+            user_data["time"] = occurred_at
             user_data["count"] = 1
             user_data["message"] = message
             return 0
@@ -138,7 +173,7 @@ class MuteManager:
         if user_data["message"] == message:
             user_data["count"] += 1
         else:
-            user_data["time"] = now
+            user_data["time"] = occurred_at
             user_data["count"] = 1
 
         user_data["message"] = message

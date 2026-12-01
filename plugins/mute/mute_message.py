@@ -1,5 +1,9 @@
+import math
+import time
+from datetime import datetime
+
 from nonebot import on_message
-from nonebot.adapters import Bot
+from nonebot.adapters import Bot, Event
 from nonebot.plugin import PluginMetadata
 from nonebot_plugin_alconna import Image, UniMsg
 from nonebot_plugin_uninfo import Uninfo
@@ -39,9 +43,27 @@ _matcher = on_message(rule=rule, priority=1, block=False)
 _flmt = FreqLimiter(30)
 
 
+def _extract_event_time(event: Event) -> float | None:
+    raw_event_time = getattr(event, "time", None)
+    if isinstance(raw_event_time, datetime):
+        try:
+            ts = raw_event_time.timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
+    elif isinstance(raw_event_time, int | float) and not isinstance(
+        raw_event_time, bool
+    ):
+        ts = float(raw_event_time)
+    else:
+        return None
+    return ts if math.isfinite(ts) and ts > 0 else None
+
+
 @_matcher.handle()
-async def _(bot: Bot, session: Uninfo, message: UniMsg):
+async def _(bot: Bot, event: Event, session: Uninfo, message: UniMsg):
+    received_time = time.time()
     entity_ids = get_entity_ids(session)
+    group_id = entity_ids.group_id or "0"
     plain_text = message.extract_plain_text().strip()
     image_list = [m.url for m in message if isinstance(m, Image) and m.url]
     img_hash = ""
@@ -51,18 +73,23 @@ async def _(bot: Bot, session: Uninfo, message: UniMsg):
     if not _message:
         return
     if duration := mute_manager.add_message(
-        entity_ids.user_id, entity_ids.group_id or "0", _message
+        entity_ids.user_id,
+        group_id,
+        _message,
+        event_time=_extract_event_time(event),
+        received_time=received_time,
     ):
         try:
-            if _flmt.check(entity_ids.user_id):
-                _flmt.start_cd(entity_ids.user_id)
+            limiter_key = (group_id, entity_ids.user_id)
+            if _flmt.check(limiter_key):
+                _flmt.start_cd(limiter_key)
                 await PlatformUtils.ban_user(
-                    bot, entity_ids.user_id, entity_ids.group_id or "0", duration
+                    bot, entity_ids.user_id, group_id, duration
                 )
                 await MessageUtils.build_message(
                     f"检测到恶意刷屏，{BotConfig.self_nickname}要把你关进小黑屋！"
                 ).send(at_sender=True)
-                mute_manager.reset(entity_ids.user_id, entity_ids.group_id or "0")
+                mute_manager.reset(entity_ids.user_id, group_id)
                 logger.info(
                     f"检测刷屏 被禁言 {duration} 分钟", "禁言检查", session=session
                 )
